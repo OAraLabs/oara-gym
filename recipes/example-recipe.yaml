@@ -1,0 +1,31 @@
+# Generic OAra Gym recipe template.
+# Copy into your own recipes directory (default: ~/.config/oara-gym/recipes/)
+# and fill in your base model, local datasets, and training hyperparameters.
+version: 1
+name: my-custom-recipe
+publish: false
+licence: private-only
+
+base:
+  hf_repo: <org/your-base-model>
+  quantize_on_load: 4bit
+  lora_r: 16
+  lora_alpha: 32
+  target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+data:
+  budget_tokens: 4096
+  val_frac: 0.05
+  sources:
+    - path: /path/to/your-train-pairs.jsonl
+      licence: private-only
+      cap: 1000
+
+dpo:
+  loss_type: sigmoid
+  beta: 0.1
+  lr: 1.0e-5
+  epochs: 1
+  grad_accum: 16
+  eval_every: 50
+  save_every_steps: 50

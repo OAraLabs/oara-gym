@@ -1,0 +1,27 @@
+# OAra Gym configuration (single-machine default; copy to ~/.config/oara-gym/gym.yaml)
+version: 1
+
+prometheus:
+  url: http://127.0.0.1:8005
+  token_env: PROMETHEUS_API_TOKEN
+
+paths:
+  work_dir: ~/.local/share/oara-gym
+  runs_dir: ~/.local/share/oara-gym/runs
+  models_dir: ~/.local/share/oara-gym/models
+  control_dir: ~/.local/share/oara-gym/control
+  recipes_dir: ~/.config/oara-gym/recipes
+
+status_service:
+  host: 127.0.0.1
+  port: 18097
+  token_env: OARA_GYM_READ_TOKEN
+
+control_service:
+  enabled: false
+  host: 127.0.0.1
+  port: 18098
+  token_env: OARA_GYM_CONTROL_TOKEN
+  intent_ttl_s: 120
+  min_interval_s: 600
+  max_per_day: 6
