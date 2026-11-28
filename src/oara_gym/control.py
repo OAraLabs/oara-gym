@@ -89,7 +89,12 @@ def create_control_app(
     clock: Callable[[], float] = time.time,
 ) -> FastAPI:
     app = FastAPI(title="OAra Gym Control", version=__version__)
-    pl = planner or ControlPlanner()
+    if planner is None:
+        from oara_gym.promote import LocalModelPlanner
+
+        pl: ControlPlanner = LocalModelPlanner(cfg)
+    else:
+        pl = planner
     intents: dict[str, _Intent] = {}
     confirmed_times: list[float] = []
 

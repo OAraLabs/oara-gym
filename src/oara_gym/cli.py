@@ -48,6 +48,29 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve-status", help="Run read-only status + /integration/manifest HTTP service")
     sub.add_parser("serve-control", help="Run separate two-step control HTTP service")
 
+    p_harv = sub.add_parser("harvest", help="Pull consented local traces from Prometheus")
+    p_harv.add_argument("--out", type=Path, default=None)
+    p_harv.add_argument("--include-text", action="store_true")
+    p_harv.add_argument("--page-size", type=int, default=200)
+
+    p_q = sub.add_parser("quantize", help="Plan or run LoRA merge + GGUF quantization")
+    p_q.add_argument("--base-model", type=Path, required=True)
+    p_q.add_argument("--adapter", type=Path, default=None)
+    p_q.add_argument("--out", type=Path, required=True)
+    p_q.add_argument("--name", required=True)
+    p_q.add_argument("--quants", default="Q4_K_M,Q5_K_M")
+    p_q.add_argument("--min-free-gib", type=float, default=10.0)
+    p_q.add_argument("--dry-run", action="store_true")
+
+    p_gate = sub.add_parser("gate", help="Evaluate statistical gates on candidate JSON scores")
+    p_gate.add_argument("--candidate", type=Path, required=True)
+    p_gate.add_argument("--rules", type=Path, required=True)
+    p_gate.add_argument("--baseline", type=Path, default=None)
+
+    p_run = sub.add_parser("run", help="Load a YAML recipe and plan/run pipeline stages")
+    p_run.add_argument("recipe", help="Path or recipe name inside paths.recipes_dir")
+    p_run.add_argument("--dry-run", action="store_true")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "init":
@@ -82,6 +105,52 @@ def main(argv: list[str] | None = None) -> int:
         from oara_gym.control import create_control_app
 
         uvicorn.run(create_control_app(cfg), host=cfg.control_service.host, port=cfg.control_service.port)
+        return 0
+
+    if args.cmd == "harvest":
+        from oara_gym.harvest import harvest_traces
+
+        res = harvest_traces(
+            cfg,
+            out_path=args.out,
+            include_text=args.include_text,
+            page_size=args.page_size,
+        )
+        print(json.dumps(res.as_dict(), indent=2))
+        return 0
+
+    if args.cmd == "quantize":
+        from oara_gym.quantize import build_quantize_plan, execute_quantize_plan
+
+        quants = [q.strip() for q in args.quants.split(",") if q.strip()]
+        plan = build_quantize_plan(
+            base_model=args.base_model,
+            adapter_dir=args.adapter,
+            out_dir=args.out,
+            name=args.name,
+            quants=quants,
+            min_free_gib=args.min_free_gib,
+        )
+        res = execute_quantize_plan(plan, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "gate":
+        from oara_gym.gates import GateRule, evaluate_gates
+
+        cand = json.loads(args.candidate.read_text(encoding="utf-8"))
+        base = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+        raw_rules = json.loads(args.rules.read_text(encoding="utf-8"))
+        rules = [GateRule(**r) for r in raw_rules]
+        verdict = evaluate_gates(cand, rules, baseline_scores=base)
+        print(json.dumps(verdict.as_dict(), indent=2))
+        return 0 if verdict.passed else 1
+
+    if args.cmd == "run":
+        from oara_gym.runner import load_recipe
+
+        spec = load_recipe(args.recipe, cfg.recipes_dir)
+        print(json.dumps(spec.plan(cfg), indent=2))
         return 0
 
     return 2

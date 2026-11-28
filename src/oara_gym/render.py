@@ -1,0 +1,43 @@
+"""Re-export of the student chat-template renderer."""
+
+from oara_gym.dpo.render import (
+    END_OF_TURN,
+    THINKING_OFF,
+    Encoder,
+    Fit,
+    HFTokenizer,
+    Rendered,
+    RenderError,
+    Student,
+    apply_template,
+    apply_template_body,
+    first_mismatch,
+    fit_to_budget,
+    load_template,
+    prepare_messages,
+    read_template_source,
+    render,
+    render_example,
+    render_prompt,
+)
+
+__all__ = [
+    "END_OF_TURN",
+    "THINKING_OFF",
+    "Encoder",
+    "Fit",
+    "HFTokenizer",
+    "Rendered",
+    "RenderError",
+    "Student",
+    "apply_template",
+    "apply_template_body",
+    "first_mismatch",
+    "fit_to_budget",
+    "load_template",
+    "prepare_messages",
+    "read_template_source",
+    "render",
+    "render_example",
+    "render_prompt",
+]
