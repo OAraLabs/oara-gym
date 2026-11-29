@@ -26,11 +26,14 @@ Local fine-tuning, DPO alignment, and statistical gating **Extension** for
 pip install -e .              # lightweight status/control + dataset CLI
 pip install -e ".[train]"     # adds PyTorch, Unsloth, PEFT, bitsandbytes
 
-oara-gym init                 # writes ~/.config/oara-gym/gym.yaml
-oara-gym harvest              # incrementally pull consented metadata from Prometheus
+oara-gym init                     # writes ~/.config/oara-gym/gym.yaml
+oara-gym harvest                  # incrementally pull consented metadata from Prometheus
 oara-gym run my-recipe --dry-run  # validate a recipe from ~/.config/oara-gym/recipes/
-oara-gym serve-status         # read-only status + /integration/manifest on 127.0.0.1:18097
-oara-gym serve-control        # separate two-step promote/rollback listener on 127.0.0.1:18098
+oara-gym run my-recipe            # execute recipe stages and write unified pipeline_state.json
+oara-gym train-sft --help         # standalone LoRA/QLoRA SFT trainer
+oara-gym train-dpo --help         # standalone dual-adapter LoRA/QLoRA DPO trainer
+oara-gym serve-status             # read-only status + /integration/manifest on 127.0.0.1:18097
+oara-gym serve-control            # separate two-step promote/rollback listener on 127.0.0.1:18098
 ```
 
 ## Connect to Prometheus (`prometheus.yaml`)

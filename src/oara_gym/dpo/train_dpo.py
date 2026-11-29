@@ -932,6 +932,12 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg.base_model:
         print("[train_dpo] ERROR: --base-model is required outside --dry-run", file=sys.stderr)
         return 2
+    if encoder is None:
+        print(
+            "[train_dpo] ERROR: --tokenizer-dir is required outside --dry-run (never train on placeholder token IDs)",
+            file=sys.stderr,
+        )
+        return 2
 
     backend = UnslothDPOBackend(cfg)
     manifest = run_training(
