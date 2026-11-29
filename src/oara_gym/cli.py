@@ -67,11 +67,22 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--rules", type=Path, required=True)
     p_gate.add_argument("--baseline", type=Path, default=None)
 
-    p_run = sub.add_parser("run", help="Load a YAML recipe and plan/run pipeline stages")
+    p_run = sub.add_parser("run", help="Load a YAML recipe and plan or execute pipeline stages")
     p_run.add_argument("recipe", help="Path or recipe name inside paths.recipes_dir")
-    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true", help="Print the resolved stage plan without executing")
+    p_run.add_argument(
+        "--stage",
+        action="append",
+        default=None,
+        help="Execute only the named stage(s) (repeatable)",
+    )
 
-    args = ap.parse_args(argv)
+    sub.add_parser("train-sft", help="Run the standalone LoRA/QLoRA SFT trainer")
+    sub.add_parser("train-dpo", help="Run the standalone LoRA/QLoRA DPO trainer")
+
+    args, extra = ap.parse_known_args(argv)
+    if extra and args.cmd not in ("train-sft", "train-dpo"):
+        ap.error(f"unrecognized arguments: {' '.join(extra)}")
 
     if args.cmd == "init":
         target = (args.config or DEFAULT_CONFIG_PATH).expanduser()
@@ -90,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
 
     if args.cmd == "status":
-        print(json.dumps(snapshot_runs(cfg.runs_dir), indent=2))
+        print(json.dumps(snapshot_runs(cfg.runs_dir, models_dir=cfg.models_dir), indent=2))
         return 0
 
     if args.cmd == "serve-status":
@@ -147,11 +158,31 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if verdict.passed else 1
 
     if args.cmd == "run":
-        from oara_gym.runner import load_recipe
+        from oara_gym.runner import execute_recipe, load_recipe
 
         spec = load_recipe(args.recipe, cfg.recipes_dir)
-        print(json.dumps(spec.plan(cfg), indent=2))
-        return 0
+        if args.dry_run:
+            print(json.dumps(spec.plan(cfg), indent=2))
+            return 0
+        state = execute_recipe(spec, cfg, dry_run=False, only_stages=args.stage)
+        print(json.dumps(state, indent=2))
+        return 0 if state.get("status") == "done" else 1
+
+    if args.cmd == "train-sft":
+        from oara_gym.sft import main as sft_main
+
+        rest = list(extra)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return sft_main(rest)
+
+    if args.cmd == "train-dpo":
+        from oara_gym.dpo.train_dpo import main as dpo_main
+
+        rest = list(extra)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return dpo_main(rest)
 
     return 2
 
