@@ -5,10 +5,11 @@ Local fine-tuning, DPO alignment, and statistical gating **Extension** for
 [OAra Beacon](https://github.com/OAraLabs/Beacon).
 
 - **Out-of-process Extension:** Runs as its own companion service (`127.0.0.1`
-  by default) and connects to Prometheus through the minimal Extension hooks
-  (`GET /integration/manifest`, `GET /v1/status`, separate `POST /v1/control/*`,
-  and consent-gated local trace export). Zero third-party or ML dependencies
-  enter Prometheus core.
+  by default) and connects to Prometheus and Beacon through the minimal
+  Extension hooks (`GET /integration/manifest`, `GET /v1/status`,
+  `GET /v2/status` (`gym-status/2` with ETag/`304` for Beacon desktop & iOS),
+  separate `POST /v1/control/*`, and consent-gated local trace export). Zero
+  third-party or ML dependencies enter Prometheus core.
 - **Single-machine first, multi-host ready:** One `gym.yaml` defaults to
   training and serving on the same local GPU box, with optional remote GPU
   orchestration.
