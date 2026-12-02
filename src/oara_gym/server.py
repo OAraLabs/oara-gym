@@ -1,9 +1,12 @@
-"""Read-only OAra Gym status & manifest service (Prometheus Extension contract).
+"""Read-only OAra Gym status & manifest service (Prometheus Extension + Beacon contract).
 
 Endpoints:
   GET /health                -> liveness
+  GET /v1/health             -> v1 liveness
+  GET /v2/health             -> v2 liveness
   GET /integration/manifest  -> declarative capabilities for Prometheus / Beacon
   GET /v1/status             -> counts-only training & pipeline status (never trace text)
+  GET /v2/status             -> Beacon `gym-status/2` read-only snapshot (ETag / 304)
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from oara_gym import __version__
 from oara_gym.config import GymConfig
@@ -448,8 +451,16 @@ def create_status_app(cfg: GymConfig) -> FastAPI:
     app = FastAPI(title="OAra Gym Status", version=__version__)
 
     @app.get("/health")
+    @app.get("/v1/health")
     async def health() -> JSONResponse:
         return JSONResponse({"status": "ok", "service": "oara-gym-status", "version": __version__}, headers=_NO_STORE)
+
+    @app.get("/v2/health")
+    async def health_v2() -> JSONResponse:
+        return JSONResponse(
+            {"status": "ok", "service": "oara-gym-status", "version": __version__, "schema": "gym-status/2"},
+            headers=_NO_STORE,
+        )
 
     @app.get("/integration/manifest")
     async def manifest(request: Request) -> JSONResponse:
@@ -485,5 +496,17 @@ def create_status_app(cfg: GymConfig) -> FastAPI:
             },
             headers=_NO_STORE,
         )
+
+    @app.get("/v2/status")
+    async def status_v2(request: Request) -> Response:
+        if not _check_bearer(request, cfg.status_service.expected_token()):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers=_NO_STORE)
+        from oara_gym.status_v2 import build_status_v2, compute_etag, etag_matches
+
+        doc = build_status_v2(cfg)
+        etag = compute_etag(doc)
+        if etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag, **_NO_STORE})
+        return JSONResponse(doc, headers={"ETag": etag, **_NO_STORE})
 
     return app
