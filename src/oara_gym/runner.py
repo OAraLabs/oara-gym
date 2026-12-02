@@ -59,7 +59,14 @@ class RecipeSpec:
             out.append("train_sft")
         if self.dpo:
             out.append("train_dpo")
-        out.extend(["quantize", "gate"])
+        out.append("quantize")
+        if isinstance(self.data.get("eval"), dict) or self.data.get("eval_enabled"):
+            out.append("eval")
+        if isinstance(self.data.get("judge"), dict) or self.data.get("judge_enabled"):
+            out.append("judge")
+        out.append("gate")
+        if self.data.get("promote_enabled"):
+            out.append("promote")
         return out
 
     def plan(self, cfg: GymConfig) -> dict[str, Any]:
@@ -342,6 +349,9 @@ DEFAULT_HANDLERS: dict[str, StageHandler] = {
 }
 
 
+_GPU_STAGES = frozenset({"train_sft", "train_dpo", "quantize", "eval", "judge"})
+
+
 def execute_recipe(
     spec: RecipeSpec,
     cfg: GymConfig,
@@ -371,6 +381,13 @@ def execute_recipe(
             "started_at": None,
             "finished_at": None,
             "detail": None if s in selected else "filtered out by --stage",
+            "reason": None if s in selected else "filtered_by_stage",
+            "done": None,
+            "total": None,
+            "unit": None,
+            "sec_per_unit": None,
+            "metric_label": None,
+            "metric_value": None,
             "metrics": None,
         }
         for s in planned_stages
@@ -382,9 +399,12 @@ def execute_recipe(
         "recipe": spec.name,
         "recipe_path": str(spec.path),
         "base": spec.base,
+        "dataset_rows": None,
         "dry_run": dry_run,
         "status": "running",
+        "status_reason": None,
         "active_stage": None,
+        "planned_service_pause": None,
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
         "stages": stage_entries,
@@ -408,6 +428,7 @@ def execute_recipe(
         entry["status"] = "running"
         entry["started_at"] = _now_iso()
         state["active_stage"] = sname
+        state["planned_service_pause"] = "business_model" if (not dry_run and sname in _GPU_STAGES) else None
         _flush()
 
         handler = merged_handlers.get(sname)
@@ -415,7 +436,10 @@ def execute_recipe(
             entry["status"] = "failed"
             entry["finished_at"] = _now_iso()
             entry["detail"] = f"no handler registered for stage {sname!r}"
+            entry["reason"] = "missing_stage_handler"
             state["status"] = "failed"
+            state["status_reason"] = "missing_stage_handler"
+            state["planned_service_pause"] = None
             _flush()
             return state
 
@@ -424,17 +448,29 @@ def execute_recipe(
             entry["status"] = str(res.get("status") or "done")
             entry["detail"] = res.get("detail")
             entry["metrics"] = res.get("metrics")
+            for k in ("done", "total", "unit", "sec_per_unit", "metric_label", "metric_value", "reason"):
+                if k in res:
+                    entry[k] = res[k]
+            if sname == "prepare_data" and isinstance(res.get("metrics"), dict):
+                rows_n = res["metrics"].get("rows")
+                if isinstance(rows_n, int):
+                    state["dataset_rows"] = rows_n
             entry["finished_at"] = _now_iso()
             _flush()
         except Exception as exc:
             entry["status"] = "failed"
             entry["detail"] = str(exc)
+            entry["reason"] = f"{sname}_failed"
             entry["finished_at"] = _now_iso()
             state["status"] = "failed"
+            state["status_reason"] = f"{sname}_failed"
+            state["planned_service_pause"] = None
             _flush()
             return state
 
     state["active_stage"] = None
+    state["planned_service_pause"] = None
     state["status"] = "done"
+    state["status_reason"] = "completed"
     _flush()
     return state
