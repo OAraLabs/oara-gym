@@ -124,6 +124,9 @@ class DPOConfig:
     smoke: bool = False
     smoke_examples: int = 200
     smoke_steps: int = 50
+    vision: bool = False
+    freeze_vision_tower: bool = True
+    image_root: str | None = None
 
 
 def lr_at(step: int, total: int, warmup: int, peak: float) -> float:
@@ -265,10 +268,66 @@ class TokenizedPair:
     rejected_spans: list[tuple[int, int]]
     source: str
     area: str
+    image_paths: list[str] = field(default_factory=list)
+    on_prem_only: bool = False
 
     @property
     def max_len(self) -> int:
         return max(len(self.chosen_ids), len(self.rejected_ids))
+
+    @property
+    def is_vision(self) -> bool:
+        return bool(self.image_paths)
+
+
+_VISION_TOWER_SEGMENTS = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+)
+_PROJECTOR_SEGMENTS = (
+    "merger.",
+    "mm_projector.",
+    "multi_modal_projector.",
+    "visual.merger.",
+)
+
+
+def freeze_vision_parameters(model: Any) -> tuple[int, int]:
+    """Freeze vision encoder weights (`visual.*`) while keeping projector + LLM LoRA trainable.
+
+    Returns ``(frozen_count, trainable_count)``.
+    """
+    frozen = 0
+    trainable = 0
+    for name, param in model.named_parameters():
+        lname = str(name).lower()
+        is_projector = any(seg in lname for seg in _PROJECTOR_SEGMENTS)
+        is_vision_tower = any(seg in lname for seg in _VISION_TOWER_SEGMENTS)
+        if is_vision_tower and not is_projector:
+            param.requires_grad = False
+            frozen += 1
+        elif getattr(param, "requires_grad", False):
+            trainable += 1
+    return frozen, trainable
+
+
+def _resolve_pair_images(row: dict[str, Any], image_root: Path | None) -> list[str]:
+    imgs = row.get("images")
+    if not isinstance(imgs, list):
+        return []
+    out: list[str] = []
+    for item in imgs:
+        if not isinstance(item, dict):
+            continue
+        raw_p = item.get("path")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        p = Path(raw_p)
+        if not p.is_absolute() and image_root is not None:
+            p = image_root / p
+        out.append(str(p))
+    return out
 
 
 def prepare_pairs(
@@ -276,14 +335,25 @@ def prepare_pairs(
     encoder: Any | None,
     *,
     max_seq: int,
+    image_root: Path | None = None,
 ) -> tuple[list[TokenizedPair], dict[str, int]]:
-    """Validate and tokenize rendered DPO pairs (or pre-checked token counts)."""
+    """Validate and tokenize rendered DPO pairs (text `dpo-pair/1` + vision `dpo-pair-vision/1`)."""
     out: list[TokenizedPair] = []
-    counts = {"total": len(rows), "kept": 0, "over_max_seq": 0, "unrendered": 0}
+    counts = {
+        "total": len(rows),
+        "kept": 0,
+        "over_max_seq": 0,
+        "unrendered": 0,
+        "text_pairs": 0,
+        "vision_pairs": 0,
+    }
     for i, row in enumerate(rows):
         errs = COMMON.validate_pair(row)
         if errs:
             raise DataError(f"row {i} ({row.get('id')}): {'; '.join(errs)}")
+        img_paths = _resolve_pair_images(row, image_root)
+        is_vision = row.get("schema") == getattr(COMMON, "DPO_VISION_PAIR_SCHEMA", "dpo-pair-vision/1") or bool(img_paths)
+        on_prem_only = bool(row.get("on_prem_only")) or is_vision
         rend = row.get("rendered")
         if not isinstance(rend, dict):
             counts["unrendered"] += 1
@@ -303,8 +373,11 @@ def prepare_pairs(
                     rejected_spans=[(p_est, p_est + r_est)],
                     source=row["source"],
                     area=row["area"],
+                    image_paths=img_paths,
+                    on_prem_only=on_prem_only,
                 ))
                 counts["kept"] += 1
+                counts["vision_pairs" if is_vision else "text_pairs"] += 1
                 continue
             raise DataError(f"row {i} ({row.get('id')}): missing 'rendered' block; run build_dpo_pairs.py mix --tokenizer-dir")
 
@@ -335,8 +408,11 @@ def prepare_pairs(
             rejected_spans=r_spans,
             source=row["source"],
             area=row["area"],
+            image_paths=img_paths,
+            on_prem_only=on_prem_only,
         ))
         counts["kept"] += 1
+        counts["vision_pairs" if is_vision else "text_pairs"] += 1
     return out, counts
 
 
@@ -417,7 +493,13 @@ class UnslothDPOBackend:
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
 
-    def _sequence_logp(self, ids: list[int], spans: list[tuple[int, int]]) -> tuple[Any, int]:
+    def _sequence_logp(
+        self,
+        ids: list[int],
+        spans: list[tuple[int, int]],
+        *,
+        vision_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[Any, int]:
         torch = self.torch
         F = torch.nn.functional
         device = next(self.model.parameters()).device
@@ -433,7 +515,10 @@ class UnslothDPOBackend:
         start_pos = max(0, first_a - 1)
         tail_k = seq_len - start_pos
 
-        logits = self.model(input_ids=x, logits_to_keep=tail_k, use_cache=False).logits
+        fwd_kwargs: dict[str, Any] = {"input_ids": x, "logits_to_keep": tail_k, "use_cache": False}
+        if vision_kwargs:
+            fwd_kwargs.update(vision_kwargs)
+        logits = self.model(**fwd_kwargs).logits
         shift_logits = logits[:, :-1, :]
         shift_labels = labels[:, start_pos + 1 :]
         mask = shift_labels != IGNORE
@@ -452,19 +537,29 @@ class UnslothDPOBackend:
             total_logp = tok_lp if total_logp is None else (total_logp + tok_lp)
         return total_logp, n_tok
 
-    def _ref_logp(self, ids: list[int], spans: list[tuple[int, int]]) -> tuple[float, int]:
+    def _vision_inputs_for_pair(self, pair: TokenizedPair) -> dict[str, Any] | None:
+        del pair
+        return None
+
+    def _ref_logp(
+        self,
+        ids: list[int],
+        spans: list[tuple[int, int]],
+        *,
+        vision_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[float, int]:
         torch = self.torch
         with torch.no_grad():
             if self.has_ref_adapter:
                 self.model.set_adapter("ref")
                 try:
-                    lp, n = self._sequence_logp(ids, spans)
+                    lp, n = self._sequence_logp(ids, spans, vision_kwargs=vision_kwargs)
                     return float(lp.item()), n
                 finally:
                     self.model.set_adapter("policy")
             else:
                 with self.model.disable_adapter():
-                    lp, n = self._sequence_logp(ids, spans)
+                    lp, n = self._sequence_logp(ids, spans, vision_kwargs=vision_kwargs)
                     return float(lp.item()), n
 
     def _dpo_grads(
@@ -507,27 +602,28 @@ class UnslothDPOBackend:
         """Split-backward DPO: frees chosen's activation graph before running rejected."""
         torch = self.torch
         cfg = self.cfg
+        v_kwargs = self._vision_inputs_for_pair(pair)
         if cfg.loss_type == "simpo":
             ref_c, ref_r = 0.0, 0.0
         else:
-            ref_c, _ = self._ref_logp(pair.chosen_ids, pair.chosen_spans)
-            ref_r, _ = self._ref_logp(pair.rejected_ids, pair.rejected_spans)
+            ref_c, _ = self._ref_logp(pair.chosen_ids, pair.chosen_spans, vision_kwargs=v_kwargs)
+            ref_r, _ = self._ref_logp(pair.rejected_ids, pair.rejected_spans, vision_kwargs=v_kwargs)
 
         # Pass 1 (no_grad): exact scalar policy log-probs -> exact analytic chain-rule weights.
         with torch.no_grad():
-            pol_c_t, len_c = self._sequence_logp(pair.chosen_ids, pair.chosen_spans)
-            pol_r_t, len_r = self._sequence_logp(pair.rejected_ids, pair.rejected_spans)
+            pol_c_t, len_c = self._sequence_logp(pair.chosen_ids, pair.chosen_spans, vision_kwargs=v_kwargs)
+            pol_r_t, len_r = self._sequence_logp(pair.rejected_ids, pair.rejected_spans, vision_kwargs=v_kwargs)
             pol_c_val, pol_r_val = float(pol_c_t.item()), float(pol_r_t.item())
 
         d_pol_c, d_pol_r, metrics = self._dpo_grads(pol_c_val, pol_r_val, ref_c, ref_r, len_c, len_r)
 
         # Pass 2 & 3: backward one sequence at a time so peak VRAM stays at 1x sequence length.
         try:
-            pol_c, _ = self._sequence_logp(pair.chosen_ids, pair.chosen_spans)
+            pol_c, _ = self._sequence_logp(pair.chosen_ids, pair.chosen_spans, vision_kwargs=v_kwargs)
             (pol_c * (d_pol_c * scale)).backward()
             del pol_c
 
-            pol_r, _ = self._sequence_logp(pair.rejected_ids, pair.rejected_spans)
+            pol_r, _ = self._sequence_logp(pair.rejected_ids, pair.rejected_spans, vision_kwargs=v_kwargs)
             (pol_r * (d_pol_r * scale)).backward()
             del pol_r
         except RuntimeError as exc:
@@ -543,13 +639,14 @@ class UnslothDPOBackend:
         self.model.eval()
         try:
             with self.torch.no_grad():
+                v_kwargs = self._vision_inputs_for_pair(pair)
                 if self.cfg.loss_type == "simpo":
                     ref_c, ref_r = 0.0, 0.0
                 else:
-                    ref_c, _ = self._ref_logp(pair.chosen_ids, pair.chosen_spans)
-                    ref_r, _ = self._ref_logp(pair.rejected_ids, pair.rejected_spans)
-                pol_c_t, len_c = self._sequence_logp(pair.chosen_ids, pair.chosen_spans)
-                pol_r_t, len_r = self._sequence_logp(pair.rejected_ids, pair.rejected_spans)
+                    ref_c, _ = self._ref_logp(pair.chosen_ids, pair.chosen_spans, vision_kwargs=v_kwargs)
+                    ref_r, _ = self._ref_logp(pair.rejected_ids, pair.rejected_spans, vision_kwargs=v_kwargs)
+                pol_c_t, len_c = self._sequence_logp(pair.chosen_ids, pair.chosen_spans, vision_kwargs=v_kwargs)
+                pol_r_t, len_r = self._sequence_logp(pair.rejected_ids, pair.rejected_spans, vision_kwargs=v_kwargs)
                 _, _, metrics = self._dpo_grads(
                     float(pol_c_t.item()), float(pol_r_t.item()), ref_c, ref_r, len_c, len_r
                 )
@@ -607,6 +704,103 @@ class UnslothDPOBackend:
         if self.torch and self.torch.cuda.is_available():
             return round(self.torch.cuda.max_memory_allocated() / 2**30, 2)
         return None
+
+
+class UnslothVisionDPOBackend(UnslothDPOBackend):
+    """Multimodal Vision DPO backend (`FastVisionModel` + `AutoProcessor`).
+
+    Freezes the vision tower (`visual.*`) by default and applies dual-adapter
+    LoRA (`policy` + frozen `ref`) to the multimodal projector and LLM layers,
+    reusing the exact same split-backward + chunked log_softmax loop.
+    Supports mixed batches of text-only (`dpo-pair/1`) and multimodal
+    (`dpo-pair-vision/1`) pairs seamlessly.
+    """
+
+    def __init__(self, cfg: DPOConfig) -> None:
+        super().__init__(cfg)
+        self.processor: Any = None
+        self.vision_param_counts: tuple[int, int] = (0, 0)
+
+    def load(self, max_seq: int) -> None:
+        import unsloth  # noqa: F401
+        import torch
+        from transformers import AutoProcessor
+        from unsloth import FastVisionModel
+
+        self.torch = torch
+        cfg = self.cfg
+        model, tokenizer = FastVisionModel.from_pretrained(
+            model_name=cfg.base_model,
+            revision=cfg.base_revision,
+            load_in_4bit=(cfg.load == "4bit"),
+            use_gradient_checkpointing=cfg.gradient_checkpointing,
+        )
+        try:
+            self.processor = AutoProcessor.from_pretrained(cfg.base_model, revision=cfg.base_revision)
+        except Exception:
+            self.processor = tokenizer
+
+        if cfg.init_adapter:
+            from peft import PeftModel
+
+            model = PeftModel.from_pretrained(model, cfg.init_adapter, adapter_name="policy", is_trainable=True)
+            if cfg.loss_type != "simpo":
+                model.load_adapter(cfg.init_adapter, adapter_name="ref", is_trainable=False)
+                self.has_ref_adapter = True
+            model.set_adapter("policy")
+            if cfg.gradient_checkpointing:
+                model.gradient_checkpointing_enable()
+        else:
+            model = FastVisionModel.get_peft_model(
+                model,
+                finetune_vision_layers=(not cfg.freeze_vision_tower),
+                finetune_language_layers=True,
+                finetune_attention_modules=True,
+                finetune_mlp_modules=True,
+                r=cfg.r,
+                lora_alpha=cfg.alpha,
+                lora_dropout=cfg.dropout,
+                bias="none",
+                random_state=cfg.seed,
+                max_seq_length=max_seq,
+            )
+            self.has_ref_adapter = False
+
+        if cfg.freeze_vision_tower:
+            self.vision_param_counts = freeze_vision_parameters(model)
+
+        model.train()
+        self.model = model
+        self.params = [p for p in model.parameters() if p.requires_grad]
+        if cfg.optim == "adamw_8bit":
+            import bitsandbytes as bnb
+
+            self.opt = bnb.optim.AdamW8bit(self.params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+        else:
+            self.opt = torch.optim.AdamW(self.params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+    def _vision_inputs_for_pair(self, pair: TokenizedPair) -> dict[str, Any] | None:
+        if not pair.image_paths or self.processor is None:
+            return None
+        from PIL import Image
+
+        device = next(self.model.parameters()).device
+        pil_images = []
+        for raw_path in pair.image_paths:
+            p = Path(raw_path)
+            if not p.is_file():
+                raise DataError(f"pair {pair.pair_id}: missing screenshot file {p}")
+            with Image.open(p) as im:
+                pil_images.append(im.convert("RGB"))
+        processed = self.processor(images=pil_images, text="", return_tensors="pt")
+        out: dict[str, Any] = {}
+        for key in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"):
+            val = processed.get(key) if isinstance(processed, dict) else getattr(processed, key, None)
+            if val is not None:
+                out[key] = val.to(device)
+        return out or None
 
 
 def _parse_stop_at(stop_at: str | None) -> float | None:
@@ -800,16 +994,27 @@ def run_training(
     final_status = "stopped" if stopped_early else "done"
     _write_beacon_state(start_step + len(step_metrics), final_status)
 
+    has_vision_on_prem = any(p.on_prem_only or p.is_vision for p in pairs) or any(
+        p.on_prem_only or p.is_vision for p in val_pairs
+    )
     manifest: dict[str, Any] = {
         "schema": POLICY.TRAIN_MANIFEST_SCHEMA,
         "trainer": "train_dpo.py",
         "status": final_status,
         "epochs_done": [] if stopped_early else list(range(1, cfg.epochs + 1)),
         "loss_type": cfg.loss_type,
+        "vision": bool(cfg.vision or has_vision_on_prem),
+        "freeze_vision_tower": cfg.freeze_vision_tower,
         "base_model": cfg.base_model,
         "base_revision": cfg.base_revision,
         "init_adapter": cfg.init_adapter,
-        "data": {"path": str(data_path), "n_train": len(pairs), "n_val": len(val_pairs)},
+        "data": {
+            "path": str(data_path),
+            "n_train": len(pairs),
+            "n_val": len(val_pairs),
+            "n_vision_train": sum(1 for p in pairs if p.is_vision),
+            "n_text_train": sum(1 for p in pairs if not p.is_vision),
+        },
         "adapter_dir": str(final_adapter),
         "config": dataclasses.asdict(cfg),
         "steps_completed": start_step + len(step_metrics),
@@ -819,7 +1024,7 @@ def run_training(
         "val_history": val_history,
         "approvals": list(approvals) if is_max_derived else [],
     }
-    manifest.update(POLICY.policy_fields(is_max_derived))
+    manifest.update(POLICY.policy_fields(is_max_derived, vision_on_prem=has_vision_on_prem))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (final_adapter / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -827,7 +1032,7 @@ def run_training(
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unsloth dual-adapter LoRA DPO / SimPO trainer for Prometheus.")
-    ap.add_argument("--data", required=True, type=Path, help="dpo-train.jsonl")
+    ap.add_argument("--data", required=True, type=Path, help="dpo-train.jsonl (text or mixed text + dpo-pair-vision/1)")
     ap.add_argument("--val", type=Path, default=None, help="Optional dpo-val.jsonl")
     ap.add_argument("--tokenizer-dir", type=Path, default=None, help="Student tokenizer directory (verifies exact spans)")
     ap.add_argument("--base-model", default="", help="Local staged base model directory")
@@ -850,6 +1055,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--save-every-minutes", type=float, default=60.0)
     ap.add_argument("--min-free-gib", type=float, default=6.0)
     ap.add_argument("--stop-at", default=None, help="ISO timestamp for clean overnight Gym window stop")
+    ap.add_argument("--vision", action="store_true", help="Enable multimodal FastVisionModel + AutoProcessor DPO")
+    ap.add_argument("--freeze-vision-tower", dest="freeze_vision_tower", action="store_true", default=True, help="Freeze visual.* encoder weights (default)")
+    ap.add_argument("--no-freeze-vision-tower", dest="freeze_vision_tower", action="store_false", help="Allow finetuning visual.* encoder weights")
+    ap.add_argument("--image-root", type=Path, default=None, help="Base directory for resolving content-addressed screenshot paths")
     ap.add_argument("--dry-run", action="store_true", help="Validate data, masks, and policy without GPU or torch")
     ap.add_argument("--smoke", action="store_true", help="Short 200-pair / 50-step smoke run")
     ap.add_argument("--resume", action="store_true", help="Resume from <out>/checkpoints/latest")
@@ -880,8 +1089,15 @@ def main(argv: list[str] | None = None) -> int:
         rnd = COMMON.load_render()
         encoder = rnd.HFTokenizer(args.tokenizer_dir / "tokenizer.json")
 
-    train_pairs, train_counts = prepare_pairs(rows, encoder, max_seq=args.max_seq)
-    val_pairs, val_counts = prepare_pairs(val_rows, encoder, max_seq=args.max_seq) if val_rows else ([], {"total": 0, "kept": 0})
+    image_root = args.image_root or args.data.parent
+    train_pairs, train_counts = prepare_pairs(rows, encoder, max_seq=args.max_seq, image_root=image_root)
+    val_pairs, val_counts = (
+        prepare_pairs(val_rows, encoder, max_seq=args.max_seq, image_root=image_root)
+        if val_rows
+        else ([], {"total": 0, "kept": 0, "text_pairs": 0, "vision_pairs": 0})
+    )
+    has_vision_pairs = bool(train_counts.get("vision_pairs") or val_counts.get("vision_pairs"))
+    use_vision = bool(args.vision or has_vision_pairs)
 
     cfg = DPOConfig(
         base_model=args.base_model,
@@ -904,14 +1120,24 @@ def main(argv: list[str] | None = None) -> int:
         min_free_gib=args.min_free_gib,
         stop_at=args.stop_at,
         smoke=args.smoke,
+        vision=use_vision,
+        freeze_vision_tower=args.freeze_vision_tower,
+        image_root=str(image_root),
     )
 
     if args.dry_run:
         lengths = [p.max_len for p in train_pairs]
+        missing_images = sum(
+            1 for p in train_pairs for img_p in p.image_paths if not Path(img_p).is_file()
+        )
         summary = {
             "mode": "dry-run",
             "data": str(args.data),
             "max_derived": is_max,
+            "on_prem_only": has_vision_pairs,
+            "vision": cfg.vision,
+            "freeze_vision_tower": cfg.freeze_vision_tower,
+            "missing_images": missing_images,
             "adapter_dir": str(adapter_dir(args.out, is_max)),
             "train_counts": train_counts,
             "val_counts": val_counts,
@@ -939,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    backend = UnslothDPOBackend(cfg)
+    backend: UnslothDPOBackend = UnslothVisionDPOBackend(cfg) if cfg.vision else UnslothDPOBackend(cfg)
     manifest = run_training(
         cfg,
         train_pairs,
