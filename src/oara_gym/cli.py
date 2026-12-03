@@ -79,9 +79,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("train-sft", help="Run the standalone LoRA/QLoRA SFT trainer")
     sub.add_parser("train-dpo", help="Run the standalone LoRA/QLoRA DPO trainer")
+    sub.add_parser("build-cua-pairs", help="Build on-prem visual near-miss DPO pairs from cua-trace/1")
 
     args, extra = ap.parse_known_args(argv)
-    if extra and args.cmd not in ("train-sft", "train-dpo"):
+    if extra and args.cmd not in ("train-sft", "train-dpo", "build-cua-pairs"):
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
 
     if args.cmd == "init":
@@ -183,6 +184,14 @@ def main(argv: list[str] | None = None) -> int:
         if rest and rest[0] == "--":
             rest = rest[1:]
         return dpo_main(rest)
+
+    if args.cmd == "build-cua-pairs":
+        from oara_gym.dpo.build_cua_pairs import main as cua_pairs_main
+
+        rest = list(extra)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return cua_pairs_main(rest)
 
     return 2
 
