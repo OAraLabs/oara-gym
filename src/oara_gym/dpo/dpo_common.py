@@ -51,6 +51,7 @@ from typing import Any, Iterable
 
 HERE = Path(__file__).resolve().parent
 DPO_PAIR_SCHEMA = "dpo-pair/1"
+DPO_VISION_PAIR_SCHEMA = "dpo-pair-vision/1"
 DPO_REPORT_SCHEMA = "distill-dpo-report/1"
 DPO_MANIFEST_SCHEMA = "distill-dpo-train-manifest/1"
 
@@ -60,6 +61,8 @@ VALID_AREAS = frozenset({
     "ask-vs-act",
     "long-horizon",
     "anchor",
+    "cua-grounding",
+    "cua-injection",
 })
 VALID_LICENCES = frozenset({"permissive", "share-alike", "private-only", "public-domain"})
 WS_RE = re.compile(r"\s+")
@@ -234,8 +237,29 @@ def pair_overlaps_eval(pair: dict[str, Any], eval_fps: set[str]) -> bool:
 def validate_pair(pair: dict[str, Any]) -> list[str]:
     """Return a list of schema/integrity problems (empty list = valid)."""
     errs: list[str] = []
-    if pair.get("schema") != DPO_PAIR_SCHEMA:
-        errs.append(f"schema must be {DPO_PAIR_SCHEMA!r}")
+    schema = pair.get("schema")
+    if schema not in (DPO_PAIR_SCHEMA, DPO_VISION_PAIR_SCHEMA):
+        errs.append(f"schema must be {DPO_PAIR_SCHEMA!r} or {DPO_VISION_PAIR_SCHEMA!r}")
+    if schema == DPO_VISION_PAIR_SCHEMA:
+        imgs = pair.get("images")
+        if not isinstance(imgs, list) or not imgs:
+            errs.append("vision pair requires non-empty images list")
+        else:
+            for img in imgs:
+                if not isinstance(img, dict) or not isinstance(img.get("path"), str) or not img.get("path"):
+                    errs.append("vision image entry requires non-empty path")
+                    break
+                if "data:image/" in img["path"] or ";base64," in img["path"]:
+                    errs.append("vision image path must be content-addressed path, never base64")
+                    break
+                sha = img.get("sha256")
+                if not isinstance(sha, str) or len(sha) != 64:
+                    errs.append("vision image entry requires 64-hex sha256")
+                    break
+        if pair.get("span_trust") != "screen/web":
+            errs.append("vision pair must declare span_trust='screen/web'")
+        if pair.get("on_prem_only") is not True:
+            errs.append("vision pair must declare on_prem_only=True")
     if not pair.get("id") or not isinstance(pair["id"], str):
         errs.append("missing string id")
     if not pair.get("source") or not isinstance(pair["source"], str):
